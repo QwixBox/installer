@@ -101,8 +101,8 @@ curl -fsSL https://get.qwixbox.com | sudo bash
 Or clone it first, if you would rather read what you are about to run as root:
 
 ```bash
-git clone https://github.com/QwixConnect/QwixBox.git
-cd QwixBox
+git clone https://github.com/QwixBox/installer.git
+cd installer
 sudo ./install.sh
 ```
 
@@ -318,8 +318,8 @@ failed attempt does not burn the production rate limit.
 ssh admin@pbx.example.com          # 'admin' on AWS, your own user on GCP, 'root' on Vultr
 
 sudo apt update && sudo apt install -y git
-git clone https://github.com/QwixConnect/QwixBox.git
-cd QwixBox
+git clone https://github.com/QwixBox/installer.git
+cd installer
 
 # First run creates /etc/qwixbox/config.env from the template and stops.
 sudo ./install.sh
@@ -400,43 +400,26 @@ curl -I https://pbx.example.com   # portal
 A port that works on the server but not from outside is the provider firewall, not the
 installer.
 
-### 7. Create an account and a tenant
+### 7. Sign in and register a phone
 
-**There is no self-service registration.** A portal account administers telephony, and a
-compromise means toll fraud billed to a tenant, so accounts are created by you on the server —
-the signup endpoint returns 404 and the API refuses it. Both commands run from the *deployed*
-API directory, which has the environment file and dependencies; the git checkout does not.
-
-**First**, create the account. The password is generated and printed once:
+If you gave the wizard a company name and an email, the install already created your account and
+its tenant — `44-admin-account.sh`. The password is generated during the install and shown once,
+deliberately kept out of `/var/log/qwixbox/`. If it has scrolled away:
 
 ```bash
-cd /opt/qwixbox-api
-sudo -u qwixbox bun run src/cli/create-user.ts \
-  --email you@example.com \
-  --name "Your Name"
+sudo cat /etc/qwixbox/first-login     # url, email, password - 0600
 ```
 
-Pass `--password` to choose your own (minimum 12 characters).
+Delete that file once you are in. If you skipped it — no `ADMIN_EMAIL` in the config, or a
+split-role install — [Signing in the first time](#signing-in-the-first-time) has the two commands
+that do the same thing by hand.
 
-**Then** give that account a tenant. A tenant owns a SIP domain, which is the isolation
-boundary, so this is deliberately a separate step:
+**There is no self-service registration and no default credential.** A portal account administers
+telephony, and a compromise means toll fraud billed to a tenant, so the signup endpoint returns
+404 and the API refuses it.
 
-```bash
-sudo -u qwixbox bun run src/cli/provision-tenant.ts \
-  --name "Acme Corp" \
-  --slug acme \
-  --domain pbx.example.com \
-  --owner you@example.com
-```
-
-`--domain` is the SIP domain endpoints register against. It is unique platform-wide, and for a
-single-tenant deployment it is normally the same as `PBX_SIP_DOMAIN`.
-
-An account with no tenant can sign in but sees only a panel telling you to run the command
-above — it is not broken, just unfinished.
-
-**Now** open `https://pbx.example.com`, sign in, create an extension in the portal, and register
-a softphone with:
+Open `https://pbx.example.com`, sign in, create an extension in the portal, and register a
+softphone with:
 
 | | |
 |---|---|
@@ -469,26 +452,20 @@ the two things a customer most often wants withheld from a general admin.
 No role can read a stored trunk password back. It is encrypted at rest and stripped from every
 API response; `admin` can only replace it.
 
-Adding a second person means two commands today — `create-user.ts` for the account, then a
-`member` row for the tenant:
+Add people from the **Users** page in the portal, or on the server with two commands — the
+account, then its membership. `provision-tenant.ts` will not do the second: it stops once the
+organization has any member.
 
 ```bash
 cd /opt/qwixbox-api
 sudo -u qwixbox bun run src/cli/create-user.ts --email ops@example.com --name "Ops"
-
-# There is no CLI for this yet, and re-running provision-tenant.ts will NOT add them -
-# it stops once the organization has any member. Insert the row directly:
-sudo -u postgres psql qwixbox -c "
-  INSERT INTO member (id, organization_id, user_id, role, created_at)
-  SELECT gen_random_uuid()::text,
-         (SELECT id FROM organization WHERE slug = 'acme'),
-         (SELECT id FROM \"user\" WHERE email = 'ops@example.com'),
-         'admin', now();"
+sudo -u qwixbox bun run src/cli/add-tenant-user.ts \
+  --email ops@example.com --tenant acme --role admin
 ```
 
-The portal has an invite endpoint, but it is not finished: there is no mail transport wired to
-it and no accept-invitation screen, so inviting someone logs a link to the journal and nothing
-else. Use the above until that is real.
+`add-tenant-user.ts` also re-roles someone who is already a member. The portal's invite endpoint
+is **not** finished — no mail transport is wired to it and there is no accept-invitation screen,
+so inviting someone logs a link to the journal and nothing else.
 
 ### Cloud gotchas worth knowing
 
@@ -521,6 +498,39 @@ sudo ./install.sh --dry-run                  # show what would run
 Re-running is safe. Each step records the SHA-256 of the script that satisfied it, so a
 completed step is skipped **until that script changes** — edit a step and it re-runs by
 itself. All output is logged to `/var/log/qwixbox/`.
+
+## Updating one component
+
+Every upstream this installs is pinned in **`versions.env`** — FreeSWITCH and its build
+dependencies, the Kamailio suite, rtpengine, PostgreSQL, Bun. Without that, two installs a week
+apart are different systems and a component cannot be patched without carrying whatever else
+moved upstream in the meantime.
+
+A step's marker covers the pins it names, so **bumping a pin re-runs only the steps that consume
+it**:
+
+```bash
+git pull
+sudo ./install.sh --list          # KAMAILIO_SERIES moved -> only 32-kamailio.sh is 'changed'
+sudo ./install.sh                 # ...and only that step runs
+```
+
+`--update` is the same thing said explicitly, and it runs postflight afterwards:
+
+```bash
+sudo ./install.sh --update list        # components and the steps behind each
+sudo ./install.sh --update kamailio    # re-runs 32 and 34, then 99-postflight
+sudo ./install.sh --update portal      # API and web only; nothing telephony restarts
+```
+
+It names what will restart and warns before anything that drops live calls or registrations.
+Override a pin for one host by setting the same key in `/etc/qwixbox/config.env` — it is sourced
+after `versions.env`, and the marker hash follows the value you actually get.
+
+**Rolling back** is reverting the pin and running again. The exception is the portal: schema
+changes reach Postgres through `drizzle-kit push --force`, which applies a rename or a narrowed
+column destructively, so a portal downgrade across a schema change is not supported. Restore from
+backup instead.
 
 ## Architecture
 
@@ -574,6 +584,7 @@ and mobile behind NAT.
 | `41-api-deploy` | API deploy, migrations, hardened systemd unit |
 | `42-nginx` | TLS termination and reverse proxy |
 | `43-portal-web` | Build the React admin portal and publish it |
+| `44-admin-account` | First portal account and its tenant (skipped without `ADMIN_EMAIL`) |
 | `50-logrotate` | Log retention |
 | `51-backups` | Nightly database and config backups |
 | `52-monitoring` | Health checks and node_exporter |
@@ -584,8 +595,8 @@ and mobile behind NAT.
 
 `99-postflight.sh` lists what remains. In short:
 
-- Create your account with `create-user.ts`, then a tenant with `provision-tenant.ts` — see
-  [step 7](#7-create-an-account-and-a-tenant). There is no self-service signup: the endpoint
+- Sign in with the account the install created, and delete `/etc/qwixbox/first-login` — see
+  [step 7](#7-sign-in-and-register-a-phone). There is no self-service signup: the endpoint
   returns 404 and the API refuses it
 - Give anyone else the narrowest role that works — a `viewer` cannot change anything, and a
   `member` cannot touch trunks or carrier credentials. See

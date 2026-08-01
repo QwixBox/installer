@@ -9,6 +9,7 @@ LOG_DIR="/var/log/qwixbox"
 STATE_DIR="/var/lib/qwixbox"
 BANNER_FILE="$SCRIPT_DIR/resources/banner.txt"
 CONFIG_FILE="/etc/qwixbox/config.env"
+VERSIONS_FILE="$SCRIPT_DIR/versions.env"
 
 STEPS=(
   "00-preflight.sh|all|Host validation, hostname/FQDN, timezone, NTP, kernel and limit tuning"
@@ -47,6 +48,28 @@ STEPS=(
   "99-postflight.sh|all|Verify services, listening ports, TLS validity; print summary"
 )
 
+# name|steps|what it disturbs|1 if it drops calls or registrations
+# `--update <name>` is intent, not mechanism: it re-runs these steps through the same --only
+# path everything else uses. Bumping the pin in versions.env and running `sudo ./install.sh`
+# does the same thing; this exists so you can say which component you meant.
+COMPONENTS=(
+  "freeswitch|30-freeswitch.sh 31-freeswitch-config.sh|freeswitch|1"
+  "kamailio|32-kamailio.sh 34-kamailio-config.sh|kamailio|1"
+  "stir-shaken|33-stir-shaken.sh|kamailio|1"
+  "rtpengine|35-rtpengine.sh|rtpengine|1"
+  "postgres|20-postgresql.sh|postgresql|1"
+  "redis|21-redis.sh|redis-server|0"
+  "bun|40-bun.sh|nothing|0"
+  "portal|41-api-deploy.sh 43-portal-web.sh|qwixbox-api, nginx reload|0"
+  "nginx|42-nginx.sh|nginx|0"
+  "mail|15-mail.sh|postfix, opendkim|0"
+  "tls|13-tls-certs.sh|certificate reload hooks|0"
+  "firewall|11-firewall.sh 12-fail2ban.sh 14-responsive-firewall.sh|nftables, fail2ban|0"
+  "dns|02-dns.sh|nothing|0"
+  "monitoring|52-monitoring.sh 53-cron.sh|timers|0"
+  "backups|51-backups.sh|timers|0"
+)
+
 # Evaluated before the tee redirect below; testing it after always says "not a terminal".
 IS_TTY=0
 [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && IS_TTY=1
@@ -66,10 +89,33 @@ fail()  { log "${C_RED}[ERROR]${C_RESET} $*" >&2; }
 
 die() { fail "$*"; exit 1; }
 
-usage() { sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() {
+  cat <<'EOF'
 
-DO_LIST=0; DO_FORCE=0; DO_DRYRUN=0; DO_QUIET=0; DO_CONFIGURE=0; DO_MENU=0
-ONLY_STEP=""; FROM_STEP=""
+  install.sh [options]   Install QwixBox. With no options, runs every pending step.
+
+    --list         Show each step and its state, then exit
+    --only NAME    Run one step (by file name, e.g. 30-freeswitch.sh)
+    --from NAME    Resume from a step and run everything after it
+    --update NAME  Update one component and postflight it; --update list shows them
+    --force        Re-run steps already marked complete
+    --dry-run      Show what would run without running it
+    --configure    Open the configuration wizard, then exit
+    --menu         Interactive menu
+    --quiet        No banner
+    -y, --yes      Do not ask for confirmation
+    -h, --help     This text
+
+  A completed step is skipped until its script changes, so editing a step re-runs it by
+  itself. The same applies to versions.env: bump a pin there and only the steps that
+  consume it re-run. Logs go to /var/log/qwixbox/.
+
+EOF
+  exit 0
+}
+
+DO_LIST=0; DO_FORCE=0; DO_DRYRUN=0; DO_QUIET=0; DO_CONFIGURE=0; DO_MENU=0; DO_YES=0
+ONLY_STEP=""; FROM_STEP=""; UPDATE_COMPONENT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -79,8 +125,11 @@ while [ $# -gt 0 ]; do
     --quiet)     DO_QUIET=1 ;;
     --configure) DO_CONFIGURE=1 ;;
     --menu)      DO_MENU=1 ;;
+    --yes|-y)    DO_YES=1 ;;
     --only)    ONLY_STEP="${2:-}"; [ -n "$ONLY_STEP" ] || die "--only needs a step name"; shift ;;
     --from)    FROM_STEP="${2:-}"; [ -n "$FROM_STEP" ] || die "--from needs a step name"; shift ;;
+    --update)  UPDATE_COMPONENT="${2:-}"
+               [ -n "$UPDATE_COMPONENT" ] || die "--update needs a component (try --update list)"; shift ;;
     -h|--help) usage ;;
     *)         die "Unknown argument: $1 (try --help)" ;;
   esac
@@ -99,6 +148,59 @@ if [ "$DO_CONFIGURE" -eq 1 ]; then
   rc=$?
   [ "$rc" -eq 0 ] && info "Configuration saved. Run 'sudo ./install.sh' to install."
   exit "$rc"
+fi
+
+component_field() {
+  local want="$1" n="$2" entry rest
+  for entry in "${COMPONENTS[@]}"; do
+    [ "${entry%%|*}" = "$want" ] || continue
+    rest="${entry#*|}"
+    case "$n" in
+      steps)    printf '%s' "${rest%%|*}" ;;
+      services) rest="${rest#*|}"; printf '%s' "${rest%%|*}" ;;
+      calls)    printf '%s' "${entry##*|}" ;;
+    esac
+    return 0
+  done
+  return 1
+}
+
+if [ -n "$UPDATE_COMPONENT" ]; then
+  if [ "$UPDATE_COMPONENT" = "list" ]; then
+    printf '\n%sComponents%s  (sudo ./install.sh --update NAME)\n\n' "$C_BOLD" "$C_RESET"
+    for entry in "${COMPONENTS[@]}"; do
+      name="${entry%%|*}"
+      [ "$(component_field "$name" calls)" = "1" ] && mark="${C_YELLOW}interrupts calls${C_RESET}" || mark=""
+      printf '  %-12s %-52s %b\n' "$name" "$(component_field "$name" steps)" "$mark"
+    done
+    printf '\n  all%s\n\n' "          every pending step - the same as running with no arguments"
+    exit 0
+  fi
+
+  [ "$UPDATE_COMPONENT" = "all" ] && exec "$0" ${DO_QUIET:+--quiet}
+
+  update_steps="$(component_field "$UPDATE_COMPONENT" steps)" \
+    || die "Unknown component: $UPDATE_COMPONENT (try --update list)"
+
+  printf '\n  Updating %s%s%s\n    steps:    %s\n    restarts: %s\n' \
+    "$C_BOLD" "$UPDATE_COMPONENT" "$C_RESET" \
+    "$update_steps" "$(component_field "$UPDATE_COMPONENT" services)"
+
+  if [ "$(component_field "$UPDATE_COMPONENT" calls)" = "1" ]; then
+    printf '  %s!!%s Calls in progress and registrations will be dropped.\n' "$C_YELLOW" "$C_RESET"
+  fi
+  printf '\n'
+
+  if [ "$DO_YES" -eq 0 ] && [ "$IS_TTY" -eq 1 ]; then
+    printf '  Continue? [y/N] '
+    read -r reply
+    case "$reply" in y|Y|yes|YES) ;; *) info "Nothing done."; exit 0 ;; esac
+  fi
+
+  for step in $update_steps; do
+    "$0" --only "$step" --force ${DO_QUIET:+--quiet} || die "$step failed - stopping."
+  done
+  exec "$0" --only 99-postflight.sh --force ${DO_QUIET:+--quiet}
 fi
 
 if [ "$DO_MENU" -eq 1 ]; then
@@ -140,9 +242,19 @@ if [ "$DO_MENU" -eq 1 ]; then
   done
 fi
 
-config_peek() {
-  [ -r "$CONFIG_FILE" ] || return 0
-  sed -n "s/^$1=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}.*/\1/p" "$CONFIG_FILE" | tail -1
+key_in() {
+  [ -r "$2" ] || return 0
+  sed -n "s/^$1=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}.*/\1/p" "$2" | tail -1
+}
+
+config_peek() { key_in "$1" "$CONFIG_FILE"; }
+
+# The value a step will actually see. Mirrors load_config's order - versions.env first, then
+# config.env - so a site override changes the marker hash exactly as a bump to the pin would.
+version_peek() {
+  local from_config
+  from_config="$(config_peek "$1")"
+  if [ -n "$from_config" ]; then printf '%s' "$from_config"; else key_in "$1" "$VERSIONS_FILE"; fi
 }
 
 step_name()  { printf '%s' "${1%%|*}"; }
@@ -166,13 +278,21 @@ step_applies() {
 
 marker_for() { printf '%s/%s.done' "$STATE_DIR" "$1"; }
 script_hash() {
-  local path="$1" input
+  local path="$1" input key
   {
     sha256sum "$path"
     # shellcheck disable=SC2013  # word splitting is the point: one line, several paths
     for input in $(sed -n 's/^#[[:space:]]*step-inputs:[[:space:]]*//p' "$path"); do
       [ -e "$SCRIPT_DIR/$input" ] || die "$(basename "$path"): step-inputs path not found: $input"
       ( cd "$SCRIPT_DIR" && find "$input" -type f -exec sha256sum {} + | sort -k2 )
+    done
+    # Only the keys this step names, never the whole file: hashing all of versions.env would
+    # make a Kamailio bump re-run FreeSWITCH, which is the opposite of the point.
+    # shellcheck disable=SC2013
+    for key in $(sed -n 's/^#[[:space:]]*step-versions:[[:space:]]*//p' "$path"); do
+      grep -q "^$key=" "$VERSIONS_FILE" \
+        || die "$(basename "$path"): step-versions key not in versions.env: $key"
+      printf '%s=%s\n' "$key" "$(version_peek "$key")"
     done
   } | sha256sum | cut -d' ' -f1
 }

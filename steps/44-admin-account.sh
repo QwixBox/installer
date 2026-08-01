@@ -19,6 +19,13 @@ fi
 
 [ -d "$API_DIR" ] || die "$API_DIR does not exist - 41-api-deploy.sh has not run."
 
+# These are invoked by path below. A rename in the portal repo would otherwise surface as a bun
+# stack trace two commands later, after the account had already been created.
+for cli in create-user.ts provision-tenant.ts; do
+  [ -f "$API_DIR/src/cli/$cli" ] \
+    || die "$API_DIR/src/cli/$cli is missing - the deployed portal does not match this installer."
+done
+
 TENANT_NAME="${TENANT_NAME:-${PBX_SIP_DOMAIN}}"
 if [ -z "${TENANT_SLUG:-}" ]; then
   TENANT_SLUG="$(printf '%s' "$TENANT_NAME" | tr '[:upper:]' '[:lower:]' \

@@ -39,8 +39,120 @@ require_debian() {
   esac
 }
 
-require_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+# Clone if absent, then put the checkout on $ref. Returns 1 when it was already there, so a
+# caller can skip a rebuild. A plain `[ -d ] || git clone` leaves an existing tree on whatever
+# it was last built at, which makes bumping a pin in versions.env do nothing on that machine.
+git_at_ref() {
+  local dir="$1" url="$2" ref="$3" want
+  [ -d "$dir/.git" ] || git clone --quiet "$url" "$dir" || die "git clone failed: $url"
+
+  want="$(git -C "$dir" rev-parse --verify --quiet "${ref}^{commit}" || true)"
+  if [ -z "$want" ]; then
+    git -C "$dir" fetch --quiet --tags --force origin || die "git fetch failed: $url"
+    want="$(git -C "$dir" rev-parse --verify --quiet "${ref}^{commit}")" \
+      || die "$url has no ref '$ref'"
+  fi
+
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$want" ] && return 1
+  git -C "$dir" checkout --detach --force --quiet "$want" \
+    || die "could not check out $ref in $dir"
+  info "$(basename "$dir") now at $ref"
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# The portal ships as a release tarball from its own repository. Steps 41, 43 and 44 all need it,
+# so fetching and validating happen once here.
+
+PORTAL_CACHE="/var/lib/qwixbox/portal"
+
+# Prints the unpacked directory on stdout, so diagnostics go to stderr - a stray info line here
+# is concatenated into the path by the caller's $( ).
+portal_fetch() {
+  local name="qwixbox-portal-$PORTAL_VERSION"
+  local root="$PORTAL_CACHE/$name" tarball="$PORTAL_CACHE/$name.tar.gz"
+
+  if [ -f "$root/contract.json" ]; then
+    printf '%s' "$root"; return 0
+  fi
+
+  install -d -m 0755 "$PORTAL_CACHE"
+
+  if [ -n "${PORTAL_TARBALL:-}" ]; then
+    # Air-gapped path. Same verification below, so there is no untested branch.
+    [ -f "$PORTAL_TARBALL" ] || die "PORTAL_TARBALL is set but $PORTAL_TARBALL does not exist."
+    cp -f "$PORTAL_TARBALL" "$tarball"
+    [ -f "$PORTAL_TARBALL.sha256" ] && cp -f "$PORTAL_TARBALL.sha256" "$tarball.sha256"
+    info "Using the portal tarball at $PORTAL_TARBALL" >&2
+  else
+    local base="$PORTAL_REPO_URL/releases/download/$PORTAL_VERSION"
+    info "Fetching portal $PORTAL_VERSION" >&2
+    curl -fsSL --retry 3 -o "$tarball" "$base/$name.tar.gz" \
+      || die "Could not download $base/$name.tar.gz - is PORTAL_VERSION a published release?"
+    curl -fsSL --retry 3 -o "$tarball.sha256" "$base/$name.tar.gz.sha256" \
+      || die "Could not download the checksum for $name.tar.gz."
+  fi
+
+  # Never unpacked before verifying: this is code that will run as root's chosen service account.
+  [ -f "$tarball.sha256" ] || die "No checksum alongside $tarball - refusing to install it."
+  ( cd "$PORTAL_CACHE" && sha256sum -c --status "$(basename "$tarball.sha256")" ) \
+    || die "Checksum mismatch on $name.tar.gz - refusing to install it."
+
+  rm -rf "$root"
+  tar -xzf "$tarball" -C "$PORTAL_CACHE" || die "Could not unpack $tarball."
+  [ -d "$root/api" ] && [ -d "$root/web-dist" ] && [ -f "$root/contract.json" ] \
+    || die "$name.tar.gz does not look like a portal release (api/, web-dist/, contract.json)."
+
+  ok "Portal $PORTAL_VERSION verified and unpacked" >&2
+  printf '%s' "$root"
+}
+
+# The installer's half of the cross-repo contract. These used to be single files that had to stay
+# identical by memory; the portal now declares what it assumes and this refuses a mismatch.
+portal_check_contract() {
+  local root="$1" c="$1/contract.json" got want key
+  command -v jq >/dev/null || apt_install jq
+
+  got="$(jq -r '.contractVersion' "$c")"
+  [ "$got" = "$PORTAL_CONTRACT_VERSION" ] || die \
+    "Portal contract mismatch: this installer speaks version $PORTAL_CONTRACT_VERSION, portal $PORTAL_VERSION speaks $got. Update the installer, or pin an older PORTAL_VERSION."
+
+  # A newly required .env key that resources/conf/api/env does not set means the API exits at
+  # start-up with a message nobody reads until the service is already down.
+  while read -r key; do
+    grep -q "^$key=" "$REPO_DIR/resources/conf/api/env" \
+      || die "Portal $PORTAL_VERSION requires $key, which resources/conf/api/env does not set."
+  done < <(jq -r '.requiredEnvKeys[]' "$c")
+
+  # A rename on the portal side is a cache miss on every call: the tier is silently off and
+  # everything still "works", slowly. Two spellings to match, because qwixbox.fetch() builds
+  # "qwixbox:%s:..." from a kind fragment, so the literal key never appears for those.
+  local kind
+  while read -r key; do
+    kind="${key#qwixbox:}"
+    grep -qr -e "$key" -e "fetch(\"$kind\"" "$REPO_DIR/resources/lua/" \
+      || die "Portal $PORTAL_VERSION writes the Redis key '$key', which no script in resources/lua reads."
+  done < <(jq -r '.redisKeyPrefixes[] | select(. != "qwixbox:warm")' "$c")
+
+  while read -r key; do
+    [ -f "$root/api/src/cli/$key" ] || die "Portal $PORTAL_VERSION is missing the CLI $key."
+  done < <(jq -r '.cliEntrypoints[]' "$c")
+
+  # Endpoints register to Kamailio, so a FreeSWITCH-local dial-string resolves to nothing and
+  # every call to an extension fails. The two tiers serve the same directory and cannot disagree.
+  want="$(jq -r '.dialString' "$c")"
+  # The Lua literal is split across lines with `..`, so this joins the quoted pieces rather than
+  # matching a single line, and normalises the egress placeholder to the API's spelling.
+  got="$(awk '/local dial_string = string.format\(/,/egress\)/' \
+           "$REPO_DIR/resources/lua/xml_handler.lua" \
+         | grep -oE '"[^"]*"' | tr -d '"' | tr -d '\n' | sed 's|sip:%s|sip:@KAM_EGRESS@|')"
+  [ -n "$got" ] || die "Could not read the dial-string out of resources/lua/xml_handler.lua."
+  [ "$got" = "$want" ] || die \
+    "Dial-string mismatch between the portal and resources/lua/xml_handler.lua.
+     portal: $want
+     lua:    $got"
+
+  ok "Portal contract v$PORTAL_CONTRACT_VERSION satisfied"
 }
 
 random_secret() {
@@ -124,6 +236,9 @@ load_config() {
   fi
   chmod 0600 "$CONFIG_FILE"
   set -a
+  # Pins first, site config second: a later assignment wins, so config.env can override any pin.
+  # shellcheck source=../versions.env
+  . "$REPO_DIR/versions.env"
   # shellcheck disable=SC1090
   . "$CONFIG_FILE"
   set +a
@@ -178,6 +293,34 @@ apt_update_once() {
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     APT_UPDATED=1
   fi
+}
+
+# Install packages at an exact version and hold them there, or at whatever the repo offers when
+# version is empty. Priority 1001 is what allows a downgrade; without the pin file
+# unattended-upgrades would move a pinned package on the first night.
+apt_at_version() {
+  local name="$1" version="$2"; shift 2
+  local file="/etc/apt/preferences.d/qwixbox-$name" p pinned=()
+
+  if [ -z "$version" ]; then
+    [ -f "$file" ] && { rm -f "$file"; info "Removed the apt pin for $name"; }
+    apt_install "$@"
+    return
+  fi
+
+  write_file "$file" 0644 <<EOF
+# Written by the QwixBox installer from ${name^^}_PKG_VERSION in versions.env.
+Package: $*
+Pin: version $version
+Pin-Priority: 1001
+EOF
+
+  for p in "$@"; do pinned+=("$p=$version"); done
+  apt_update_once
+  info "Installing at $version: $*"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+    -o Dpkg::Options::=--force-confold "${pinned[@]}" \
+    || die "No such version '$version' for $name - check what the repo offers with apt-cache policy."
 }
 
 apt_install() {
@@ -323,8 +466,6 @@ bun_as() {
     "cd '$dir' && BUN_INSTALL_CACHE_DIR='$cache' BUN_TMPDIR='$cache/tmp' TMPDIR='$cache/tmp' $*" \
     "$user"
 }
-
-psql_super() { su - postgres -c "psql -v ON_ERROR_STOP=1 $*"; }
 
 pg_role_exists() {
   su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='$1'\"" | grep -q 1

@@ -1,44 +1,23 @@
 #!/usr/bin/env bash
-# Build the React admin portal and publish it for nginx.
-# step-inputs: resources/conf/portal-web
+# Publish the React admin portal from the release tarball for nginx to serve.
+# step-versions: PORTAL_VERSION
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/common.sh"
 
 require_root
 load_config
 
-TPL="$REPO_DIR/resources/conf/portal-web"
-
-SRC="$REPO_DIR/portal/web"
 WEB_ROOT="${WEB_ROOT:-/var/www/qwixbox-portal}"
-BUILD_USER="${API_USER:-qwixbox}"
 
-[ -d "$SRC" ] || die "No portal source at $SRC."
-command -v bun >/dev/null || die "Bun is not installed - run 40-bun.sh first."
-
-BUILD_DIR="/var/tmp/qwixbox-portal-build"
-rm -rf "$BUILD_DIR"
-install -d -m 0755 -o "$BUILD_USER" -g "$BUILD_USER" "$BUILD_DIR"
-
-rsync -a --exclude 'node_modules' --exclude 'dist' "$SRC/" "$BUILD_DIR/"
-chown -R "$BUILD_USER:$BUILD_USER" "$BUILD_DIR"
-
-deploy_template "$TPL/env.production" "$BUILD_DIR/.env.production" 0644 "$BUILD_USER:$BUILD_USER" || true
-
-info "Installing portal dependencies"
-bun_as "$BUILD_USER" "$BUILD_DIR" bun install --frozen-lockfile \
-  || bun_as "$BUILD_USER" "$BUILD_DIR" bun install \
-  || die "bun install failed for the portal."
-
-info "Building the portal"
-bun_as "$BUILD_USER" "$BUILD_DIR" bun run build \
-  || die "Portal build failed."
-
-[ -d "$BUILD_DIR/dist" ] || die "Build produced no dist/ directory."
+# Built in the portal repo's CI, not here: the SPA has no build-time configuration left, so a CI
+# build and an on-server build are byte-identical and the server needs none of the toolchain.
+PORTAL_ROOT="$(portal_fetch)"
+DIST="$PORTAL_ROOT/web-dist"
+[ -d "$DIST" ] || die "No web-dist/ in the portal tarball - was it built by the release workflow?"
 
 install -d -m 0755 "$(dirname "$WEB_ROOT")"
 rm -rf "${WEB_ROOT}.new"
-cp -a "$BUILD_DIR/dist" "${WEB_ROOT}.new"
+cp -a "$DIST" "${WEB_ROOT}.new"
 chown -R root:www-data "${WEB_ROOT}.new"
 chmod -R u=rwX,g=rX,o= "${WEB_ROOT}.new"
 
@@ -47,11 +26,11 @@ if [ -d "$WEB_ROOT" ]; then
   mv "$WEB_ROOT" "${WEB_ROOT}.old"
 fi
 mv "${WEB_ROOT}.new" "$WEB_ROOT"
-rm -rf "${WEB_ROOT}.old" "$BUILD_DIR"
+rm -rf "${WEB_ROOT}.old"
 
 files="$(find "$WEB_ROOT" -type f | wc -l)"
 size="$(du -sh "$WEB_ROOT" | cut -f1)"
-ok "Portal published to $WEB_ROOT ($files files, $size)"
+ok "Portal $PORTAL_VERSION published to $WEB_ROOT ($files files, $size)"
 
 if systemctl is-active --quiet nginx; then
   systemctl reload nginx

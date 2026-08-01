@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # PostgreSQL from PGDG, pg_hba, tuning, WAL/backup prep.
 # step-inputs: resources/conf/postgresql
+# step-versions: PG_VERSION
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/common.sh"
 
@@ -9,7 +10,6 @@ load_config
 
 TPL="$REPO_DIR/resources/conf/postgresql"
 
-PG_VERSION="${PG_VERSION:-18}"
 
 codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
 apt_add_repo "pgdg" \

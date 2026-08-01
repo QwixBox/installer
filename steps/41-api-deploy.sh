@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hono API build, Drizzle push, systemd unit, secrets.
-# step-inputs: resources/conf/api
+# step-inputs: resources/conf/api resources/lua
+# step-versions: DRIZZLE_KIT_VERSION PORTAL_VERSION PORTAL_CONTRACT_VERSION
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/common.sh"
 
@@ -9,9 +10,11 @@ load_config
 
 TPL="$REPO_DIR/resources/conf/api"
 
-SRC="$REPO_DIR/portal/api"
-[ -d "$SRC" ] || die "No API source at $SRC."
 command -v bun >/dev/null || die "Bun is not installed - run 40-bun.sh first."
+
+PORTAL_ROOT="$(portal_fetch)"
+portal_check_contract "$PORTAL_ROOT"
+SRC="$PORTAL_ROOT/api"
 
 if ! id -u "$API_USER" >/dev/null 2>&1; then
   adduser --system --group --home "$API_DIR" --shell /usr/sbin/nologin \
@@ -46,8 +49,10 @@ bun_as "$API_USER" "$API_DIR" bun install --frozen-lockfile --production \
   || die "bun install failed."
 
 if grep -q '"drizzle-kit"' "$API_DIR/package.json" 2>/dev/null && [ -f "$API_DIR/drizzle.config.ts" ]; then
-  info "Applying database migrations"
-  bun_as "$API_USER" "$API_DIR" bunx drizzle-kit push --force \
+  # Pinned: --production skips devDependencies, so bunx fetches this from npm at deploy time and
+  # unpinned would mean an arbitrary version doing `push --force` against a live database.
+  info "Applying database migrations (drizzle-kit $DRIZZLE_KIT_VERSION)"
+  bun_as "$API_USER" "$API_DIR" "bunx drizzle-kit@$DRIZZLE_KIT_VERSION push --force" \
     || die "Database migration failed - not starting the API against a mismatched schema."
   ok "Migrations applied"
 fi

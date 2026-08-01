@@ -2,13 +2,14 @@
 # FreeSWITCH from source. The module selection below is the intent-carrying part; every enabled
 # module needs its dev library in the apt list or the build dies mid-make.
 # step-inputs: resources/freeswitch.service
+# step-versions: FS_VERSION LIBKS_REF SOFIA_SIP_REF SPANDSP_REF
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/common.sh"
 
 require_root
 load_config
 
-FS_VERSION="${1:-${FS_VERSION:-v1.11.1}}"
+FS_VERSION="${1:-$FS_VERSION}"
 FS_SOUND_RATES="${FS_SOUND_RATES:-8000 48000}"
 BUILD_DIR="/usr/src"
 PREFIX="/usr/local/freeswitch"
@@ -30,10 +31,10 @@ sudo apt -y install \
   libhiredis-dev
 
 cd "$BUILD_DIR"
-[ -d "$BUILD_DIR/libks" ]      || sudo git clone https://github.com/signalwire/libks.git
-[ -d "$BUILD_DIR/spandsp" ]    || sudo git clone https://github.com/freeswitch/spandsp.git
-[ -d "$BUILD_DIR/freeswitch" ] || sudo git clone -b "$FS_VERSION" https://github.com/signalwire/freeswitch.git
-[ -d "$BUILD_DIR/sofia-sip" ]  || sudo git clone https://github.com/freeswitch/sofia-sip.git
+git_at_ref "$BUILD_DIR/libks"      https://github.com/signalwire/libks.git      "$LIBKS_REF"      || true
+git_at_ref "$BUILD_DIR/spandsp"    https://github.com/freeswitch/spandsp.git    "$SPANDSP_REF"    || true
+git_at_ref "$BUILD_DIR/freeswitch" https://github.com/signalwire/freeswitch.git "$FS_VERSION"     || true
+git_at_ref "$BUILD_DIR/sofia-sip"  https://github.com/freeswitch/sofia-sip.git  "$SOFIA_SIP_REF"  || true
 
 UNIT_TEMPLATE="$REPO_DIR/resources/freeswitch.service"
 [ -f "$UNIT_TEMPLATE" ] || die "Missing $UNIT_TEMPLATE - is the repo checkout complete?"

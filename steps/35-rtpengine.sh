@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # RTP relay and WebRTC media bridging (DTLS-SRTP <-> RTP).
 # step-inputs: resources/conf/rtpengine
+# step-versions: RTPENGINE_PKG_VERSION
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/common.sh"
 
@@ -9,7 +10,7 @@ load_config
 
 TPL="$REPO_DIR/resources/conf/rtpengine"
 
-apt_install rtpengine-daemon rtpengine-utils
+apt_at_version rtpengine "$RTPENGINE_PKG_VERSION" rtpengine-daemon rtpengine-utils
 
 KERNEL_TABLE=0
 if apt_install rtpengine-kernel-dkms 2>/dev/null && modprobe xt_RTPENGINE 2>/dev/null; then

@@ -2,7 +2,7 @@
 # One-line installer: curl -fsSL https://get.qwixbox.com | sudo bash
 set -euo pipefail
 
-REPO="${QWIXBOX_REPO:-https://github.com/QwixConnect/QwixBox.git}"
+REPO="${QWIXBOX_REPO:-https://github.com/QwixBox/installer.git}"
 BRANCH="${QWIXBOX_BRANCH:-main}"
 DEST="${QWIXBOX_DEST:-/usr/src/qwixbox}"
 

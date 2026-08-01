@@ -7,6 +7,8 @@ node_modules/
 config.env
 *.env
 !.env.example
+# Upstream version pins - tracked on purpose, and the *.env rule above would eat it.
+!versions.env
 
 # Backups left behind by lib/common.sh write_file
 *.bak-*
