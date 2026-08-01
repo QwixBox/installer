@@ -17,3 +17,8 @@ config.env
 
 # Local Claude Code / editor state, not project configuration.
 .claude/
+
+# The portal and the site are their own repositories now (QwixBox/portal, QwixBox/site).
+# A stale local copy here would be served by nothing and edited by mistake.
+/portal/
+/site/

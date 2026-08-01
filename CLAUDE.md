@@ -14,10 +14,7 @@ QwixBox is an installer for a full VoIP PBX stack on Debian 13: Kamailio (public
 - `resources/freeswitch.service` — systemd unit template. `${PREFIX}` is substituted by sed at deploy time (systemd does not expand shell variables), so keep the placeholder intact.
 - `resources/conf/` — every configuration file the steps deploy, one directory per step (`kamailio/`, `nginx/`, `freeswitch/`, …). These were inline heredocs until they got long enough that the shell quoting was doing more harm than the co-location was worth; the reasoning comments moved into the file they describe. See "Config templates" below.
 - `resources/lua/` — the call-time scripts, deployed by `31-freeswitch-config.sh`. This is the code that runs while a call is being set up; see "Call-time resolution" below.
-- `portal/api/` — Bun/Hono API. Owns every write: Postgres, the Redis cache, and Kamailio's `subscriber`/`domain` tables. Also holds the operator CLIs in `src/cli/`.
-- `portal/web/` — React admin portal (Vite, TanStack Router, React Query, Mantine). Built and published by `43-portal-web.sh`.
 - `bootstrap.sh` — the one-line installer (`curl -fsSL https://get.qwixbox.com | sudo bash`). Checks the OS and architecture, clones or fast-forwards this repo into `/usr/src/qwixbox`, then `exec`s `install.sh` with the same arguments.
-- `site/` — the marketing site and docs at qwixbox.com: Astro built to static assets, served by one Cloudflare Worker that also answers `get.qwixbox.com` with `bootstrap.sh`. See "The site" below. Nothing here runs on a PBX.
 
 Steps read their configuration from `/etc/qwixbox/config.env` via `load_config`, and reference repo files through `$REPO_DIR` (set by `lib/common.sh`). Earlier versions cloned this repo onto the target to find `resources/`, which meant a local edit did nothing until pushed — that is gone; the local checkout is used directly.
 
@@ -33,36 +30,51 @@ Kamailio owns the public SIP ports (5060/5061) and does registration, auth and f
 
 ## The recurring failure mode here — read this before adding a check
 
-The same bug has been found in this codebase five separate times: **elaborate, well-commented configuration wired to nothing.** The RBAC role model guarded 2 of ~30 routes; role resolution read a session field that does not exist, so every user was a `member` and a `viewer` could delete extensions; the `apiKey` plugin was unused, broken and live on an internet-facing path; `sendInvitationEmail` was an empty function whose comment described a link that did not exist; a `pg_query_one` helper made a Lua fallback tier look present when nothing called it.
+The same bug has been found in this codebase six separate times: **elaborate, well-commented configuration wired to nothing.** The RBAC role model guarded 2 of ~30 routes; role resolution read a session field that does not exist, so every user was a `member` and a `viewer` could delete extensions; the `apiKey` plugin was unused, broken and live on an internet-facing path; `sendInvitationEmail` was an empty function whose comment described a link that did not exist; a `pg_query_one` helper made a Lua fallback tier look present when nothing called it; and `resources/conf/portal-web/env.production` set two `VITE_` variables the SPA never read, which was proven only by building with and without it and diffing the output.
 
 Detailed comments are what makes this hard to see — the prose describes intent so convincingly that the absent enforcement reads as present. So:
 
-- **Make the check structural, not remembered.** `permission` is a *required* option on `crudRoutes` (`portal/api/src/lib/crud.ts`) precisely so a new resource cannot be added without one. Prefer that shape over "remember to add the middleware".
+- **Make the check structural, not remembered.** `permission` is a *required* option on `crudRoutes` (the portal repo's `api/src/lib/crud.ts`) precisely so a new resource cannot be added without one. Prefer that shape over "remember to add the middleware".
 - **Prove a control works by trying to break it.** Every one of the above passed typecheck, lint and build. Sign in as the low-privilege role and attempt the thing it must not do; then re-run the identical sequence after the fix.
 - Sub-path routes (`/:id/members`, `/:id/options`, `/:id/password`) are separate Hono apps mounted onto the parent, so they do **not** inherit its `crudRoutes` gate. Each mounts its own `requireTenant` + `requirePermission` — check for both when touching them.
 - A `validate` hook on `crudRoutes` gets `existing`, the pre-update row, and a paired-field check **must** use it. A PATCH carries only the fields being changed, so validating `body` alone sees half a pair as absent and skips the check entirely — that is how a cross-tenant id gets written, by sending it without its type.
 
-## The portal (portal/api, portal/web)
+## The portal — a separate repository
 
-- **A tenant IS a better-auth organization.** `session.activeOrganizationId` is the scope for every request. `requireTenant` (`portal/api/src/middleware/tenant.ts`) refuses to proceed without one rather than defaulting to "all" — an unscoped query here is a data breach, not a bug. This is the isolation boundary; the plan chose API-layer enforcement over Postgres RLS because the API is the only writer.
-- **The role comes from the `member` row, re-read on every request** — not from the session. Two reasons, both bugs that happened: `session.activeOrganizationRole` does not exist (so the `?? "member"` fallback fired every time), and `activeOrganizationId` is copied into the session at set-active time, so a removed member kept full access for up to eight hours. One indexed lookup on `(user_id, organization_id)`.
-- Roles are defined once in `portal/api/src/auth.ts` via `createAccessControl`, exported as `ROLES`, and enforced by `requirePermission` calling `.authorize()`. Add a permission to the statement, not to a hard-coded role list. An unknown role is refused, never defaulted.
-- **No self-service registration**, by design — a portal account administers telephony, so a compromise is toll fraud on a customer's bill. Three layers: nginx 404s `^/api/auth/sign-up`, a `databaseHooks.user.create.before` hook throws unless an in-process flag is set, and `src/cli/create-user.ts` sets that flag. `emailAndPassword.disableSignUp` is **not** usable here — better-auth enforces it in the same handler `auth.api.signUpEmail()` calls, so it would block the CLI too.
-- There is **no default credential.** `44-admin-account.sh` creates the first account and its tenant when `ADMIN_EMAIL` is set, with a password generated per install — written to fd 3 and `/etc/qwixbox/first-login` (0600) so it never reaches `/var/log/qwixbox/`. Without `ADMIN_EMAIL` the step is a no-op and the operator runs `create-user.ts` then `provision-tenant.ts` by hand. A second user needs `add-tenant-user.ts`, not `provision-tenant.ts` — the latter stops once the organization has any member.
-- The `organization` plugin's `sendInvitationEmail` only logs the link: there is no accept-invitation route in the SPA, so the invite path does not work end to end even though password reset (also `lib/mail.ts`) does.
+The API and the admin SPA live in **[QwixBox/portal](https://github.com/QwixBox/portal)**, which has
+its own `CLAUDE.md` for anything internal to them (tenancy, RBAC, the drizzle push semantics, React
+Query). What matters *here* is only the seam:
+
+- **The installer never builds the portal.** `41-api-deploy.sh` and `43-portal-web.sh` download the
+  release tarball for `PORTAL_VERSION`, verify its SHA-256, and unpack it. `portal_fetch` in
+  `lib/common.sh` does the fetching; `PORTAL_TARBALL=/path/to/file` substitutes a local file through
+  the identical verification path, so there is no untested branch.
+- **`portal_check_contract` is the seam made structural.** The tarball ships a `contract.json`
+  extracted from the portal's own source, and step 41 refuses to install a build whose contract this
+  installer cannot satisfy — rather than discovering the disagreement as a failed call at 3am. It
+  checks five things: `contractVersion` against `PORTAL_CONTRACT_VERSION`; every `requiredEnvKeys`
+  entry against `resources/conf/api/env`; every `redisKeyPrefixes` entry against `resources/lua/`;
+  every `cliEntrypoints` entry; and the dial-string against `xml_handler.lua`.
+- The Redis check must match **two spellings**: `qwixbox.fetch("call", …)` in `qwixbox.lua` builds
+  `qwixbox:%s:…` from a kind fragment, so the literal key never appears for `call`, `rg`, `ivr` or
+  `tc`. The dial-string check joins a Lua literal split across lines with `..`. Both of those were
+  false results the first time and were fixed by running them, not by reading them.
+- **Adding a Redis key, a `required()` env key or a CLI is a change in both repositories** — a
+  `contractVersion` bump there, the matching `resources/` change here. That is the cost of the split,
+  and it is paid at install time instead of at call time.
 - `42-nginx.sh` gates the SPA with `auth_request` against `GET /internal/session` (200/401, fails closed). Two things there are load-bearing: **`location = /` must exist as an exact match** or the site root falls into the gated prefix and an anonymous visitor 404s at `/` with no way to reach the login page; and `/assets/` must stay public or the login page cannot load its own bundle. The second is an accepted limitation, documented in the README — route names stay readable.
 - better-auth reads the client address from **`x-real-ip`, not `x-forwarded-for`**. nginx builds XFF with `$proxy_add_x_forwarded_for`, which appends to whatever the client sent, so a client can prepend a fake address and be rate-limited as that. Without a usable header better-auth falls back to one shared bucket per path, which is worse than no limiter: one attacker locks out every user.
-- **The schema reaches Postgres through `drizzle-kit push --force`, not through the migration files.** `41-api-deploy.sh` diffs `src/db/schema.ts` against the live database; `drizzle-kit migrate` is never run, so `drizzle/0000_init.sql` and its journal are `db:generate` output that nothing applies. `schema.ts` is the only source of truth — hand-editing the SQL does nothing. Two consequences: `--force` skips confirmation, so a rename or a narrowed column applies destructively to an existing install; and `drizzle.config.ts` must keep listing `schema.ts` *and* `auth-schema.ts` explicitly, because drizzle-kit parses files rather than following re-exports and would otherwise emit a schema with no auth tables.
-- **Plaintext SIP secrets never leave the API.** The `*Enc` columns (SIP passwords, voicemail PINs, trunk credentials) are AES-256-GCM in `src/lib/crypto.ts`, stored as `iv:tag:ciphertext` base64; `services/kamailio-sync.ts` decrypts, computes HA1/HA1b and writes only the digest into Kamailio's `subscriber` table. That projection is **one-way** on purpose — our schema wins on disagreement and a rebuild fixes it — which is why it uses its own pool and its own credentials.
-- Postgres has both databases: `kamailio` and `qwixbox` (that is the API's, despite the repo name). The systemd unit is `qwixbox-api`, the service account `qwixbox`, the deploy directory `/opt/qwixbox-api`. CLIs must be run from there, not the git checkout — the checkout has neither `.env` nor dependencies.
-- React Query v5 tracks which result properties a component reads, so **passing a whole `useQuery` result down to a child breaks the subscription.** Destructure at the call site and pass the fields (`QueryState` in `components/Resource.tsx` takes them separately, with a comment saying why). Also check `isEmpty` against `isSuccess`, not just an empty array — a failed fetch otherwise renders "No trunks yet".
+- There is **no default credential.** `44-admin-account.sh` creates the first account and its tenant when `ADMIN_EMAIL` is set, with a password generated per install — written to fd 3 and `/etc/qwixbox/first-login` (0600) so it never reaches `/var/log/qwixbox/`. Without `ADMIN_EMAIL` the step is a no-op and the operator runs `create-user.ts` then `provision-tenant.ts` by hand. A second user needs `add-tenant-user.ts`, not `provision-tenant.ts` — the latter stops once the organization has any member.
+- **No self-service registration**, by design — a portal account administers telephony, so a compromise is toll fraud on a customer's bill. The installer's layer is nginx 404ing `^/api/auth/sign-up`; the API has two more of its own.
+- Postgres has both databases: `kamailio` and `qwixbox` (that is the API's, despite the repo name). The systemd unit is `qwixbox-api`, the service account `qwixbox`, the deploy directory `/opt/qwixbox-api`. CLIs must be run from there, not a git checkout — the checkout has neither `.env` nor dependencies.
+- **A portal downgrade across a schema change is not supported.** The API applies `schema.ts` with `drizzle-kit push --force`, so a rename or a narrowed column is destructive. Pinning `PORTAL_VERSION` back does not bring the data back; that is a restore from backup.
 - `bun install` fails for an unprivileged user against a root-owned bun cache. Use `bun_as` from `lib/common.sh`.
 
 ## Call-time resolution (resources/lua)
 
 `31-freeswitch-config.sh` binds `mod_lua` as the primary XML handler and `mod_xml_curl` second; bindings fall through, so declining in Lua is how a request reaches the API. Two tiers on purpose:
 
-1. `xml_handler.lua` answers from Redis, reached through `mod_hiredis`. The API writes those keys; Lua only ever reads them. Key shapes are contractual — they are listed in `portal/api/src/services/redis.ts`, and changing one means changing both sides.
+1. `xml_handler.lua` answers from Redis, reached through `mod_hiredis`. The API writes those keys; Lua only ever reads them. Key shapes are contractual — they are listed in the portal repo's `api/src/services/redis.ts`, and changing one means changing both sides.
 2. `mod_xml_curl` → the API → Postgres, for anything the cache does not hold.
 
 - **Bind xml_curl only to sections the API actually serves — `directory|dialplan`.** `configuration` was bound as well, with a comment claiming the API served it; `routes/fs-xml.ts` answers every configuration request with "not found", so it only ever cost an HTTP round trip per section at module load and on `reloadxml`. During an install it produced exactly 12 `[ERR] mod_xml_curl.c:319 Received HTTP error 0` lines, because FreeSWITCH starts at step 30 and the API does not exist until step 41. Reproduced both ways in the container: 12 errors with the binding, 0 without, API stopped in both cases.
@@ -73,7 +85,7 @@ Detailed comments are what makes this hard to see — the prose describes intent
 - `rebuildTenant` purges before repopulating, using the **enumerated** patterns in `keys.tenantPatterns` rather than `qwixbox:*:<domain>*` — the trailing wildcard would also match a tenant whose domain merely starts with this one. A new key shape must be added there or it survives a rebuild as a ghost.
 - **mod_hiredis is patched at build time and must stay patched.** Upstream passes the Redis reply straight into `stream->write_function(stream, response)`, which is printf-style — so the reply *is* the format string. Any cached value containing `%` comes back corrupted: an outbound route pattern `^1%d%d…` was returned with the `%d` sequences expanded into garbage numbers (248 bytes in Redis, 316 out of `hiredis_raw`), so it never matched and every outbound call died as `UNALLOCATED_NUMBER`. It is also a format-string vulnerability reachable from tenant-controlled data, since patterns, extension names and caller IDs all flow through this cache. `30-freeswitch.sh` rewrites it to `write_function(stream, "%s", response)` behind a grep guard. If that guard ever warns, check upstream before assuming it is fixed.
 - **Outbound carrier selection happens in FreeSWITCH, not Kamailio.** The Lua matches `outboundRoute.pattern` (a regex) against the number as dialled, applies strip/prepend, and passes the chosen carrier in `X-Trunk-Target`; `route[TOTRUNK]` rebuilds the R-URI around it. There is no `drouting` module and the `dr_*` tables are not created. An earlier design had `do_routing()` reading `dr_gateways`/`dr_rules` with nothing populating them, so every outbound call answered 404 — and the schema comments described the projection as if it existed. Do not reintroduce drouting without removing the Lua path: `dr_rules` matches prefixes and cannot express the regex, and by the egress pass the original dialled number is gone.
-- **Endpoints register to Kamailio, so FreeSWITCH holds no registrations.** `route[REGISTRAR]` calls `save("location")` and exits — the REGISTER never reaches FreeSWITCH. The stock directory dial-string `${sofia_contact(...)}` therefore resolves to nothing, and every call to an extension failed with `USER_NOT_REGISTERED`: colleague-to-colleague and every inbound DID once it reached its destination. The dial-string now sends the call back out to Kamailio (`sip_route_uri`, R-URI left as `user@domain`) and `route[TOSUBSCRIBER]` does the `lookup("location")`. **The dial-string exists in two places** — `resources/lua/xml_handler.lua` and `portal/api/src/routes/fs-xml.ts` (the xml_curl fallback tier) — and they must stay identical, which is why both read the egress address from configuration rather than hard-coding it.
+- **Endpoints register to Kamailio, so FreeSWITCH holds no registrations.** `route[REGISTRAR]` calls `save("location")` and exits — the REGISTER never reaches FreeSWITCH. The stock directory dial-string `${sofia_contact(...)}` therefore resolves to nothing, and every call to an extension failed with `USER_NOT_REGISTERED`: colleague-to-colleague and every inbound DID once it reached its destination. The dial-string now sends the call back out to Kamailio (`sip_route_uri`, R-URI left as `user@domain`) and `route[TOSUBSCRIBER]` does the `lookup("location")`. **The dial-string exists in two places** — `resources/lua/xml_handler.lua` and the portal repo's `api/src/routes/fs-xml.ts` (the xml_curl fallback tier) — and they must stay identical, which is why both read the egress address from configuration rather than hard-coding it.
 - `is_domain_local()` is what separates an internal call from a carrier-bound one on the egress pass, so the `domain` module's in-memory cache must be reloaded when a tenant is added. It has **no `db_mode`**; `reloadKamailio()` issues `domain.reload` for exactly this reason.
 - **`kamcmd` exits 0 even when it cannot open the control socket.** The API's service account was not in the `kamailio` group and the socket was `0600`, so every `permissions.addressReload`, `dispatcher.reload` and `domain.reload` failed silently — a trunk or tenant change did not take effect until Kamailio was restarted. Fixed with `modparam("ctl", "mode", 0660)` plus group membership in `41-api-deploy.sh`; `reloadKamailio()` now inspects stderr rather than the exit status. If you add a reload, check its output.
 - Rebuild the R-URI as `$rU + "@" + target`, not just `$du`. Setting only the destination URI sends the packet to the carrier while leaving the R-URI pointing at our own egress port, and carriers reject an R-URI whose host is not theirs.
@@ -95,18 +107,11 @@ Static checks first — but do not stop there. `bash -n` and `shellcheck` both p
 
 ```sh
 bash -n install.sh
-shellcheck install.sh
-
-# Portal, when it was touched. TanStack's route tree is generated, so typecheck regenerates it
-# (`bun run routes` regenerates it alone, for when it is stale mid-edit).
-cd portal/api && bunx tsc -p tsconfig.json --noEmit   # see below; `bun run typecheck` exits 127
-cd portal/api && bun run format                       # prettier; there is no lint here
-cd portal/web && bun run typecheck && bun run lint && bun run build
+shellcheck -S warning install.sh lib/*.sh steps/*.sh bootstrap.sh
 ```
 
-**`portal/api`'s `typecheck` script is broken and has never run:** `typescript` is not among its dependencies (nothing in `bun.lock`, no `node_modules/typescript`), so `tsc --noEmit` exits 127 with `command not found` unless the machine happens to have a global `tsc`. Use `bunx tsc -p tsconfig.json --noEmit`, which fetches it and passes clean, or add the devDependency. `portal/web` pins `typescript` properly, so its script works.
-
-Two other portal commands need setting up before they work. Any `drizzle-kit` command (`db:generate`, `db:push`, `db:studio`) reads `DATABASE_URL` and `drizzle.config.ts` throws without it — the installer writes one into `/opt/qwixbox-api/.env`, so local work needs a `portal/api/.env`. `typecheck` does not, which is why the failure only shows up when you reach for drizzle. And `src/db/auth-schema.ts` is **committed, not generated at deploy**: change a better-auth plugin or field and re-run `bun run auth:generate` by hand.
+Portal checks live in the portal repo now — see its `CLAUDE.md`. Nothing in this repository builds
+or typechecks TypeScript any more.
 
 Real verification is an end-to-end run in a Debian 13 systemd container (~2 min on 12 cores). This is the only thing that catches missing dev libraries, modules that fail to load at boot, and service start-up problems.
 
@@ -120,8 +125,13 @@ docker run -d --name fs-test --privileged --cgroupns=host \
 # ahead makes the script's `git pull --ff-only` a no-op ("Already up to date") instead of
 # reverting the changes under test.
 
-docker exec -d fs-test bash -c '/root/install.sh >/var/log/fs.log 2>&1; echo $? >/var/log/fs.exit'
+# 13-tls-certs.sh dies without a resolvable PBX_FQDN, so seed a self-signed cert at
+# /etc/letsencrypt/live/$PBX_FQDN and the `[ -d "$LIVE" ]` guard short-circuits issuance.
+
+docker exec -d fs-test bash -c '/usr/src/qwixbox/install.sh >/var/log/fs.log 2>&1; echo $? >/var/log/fs.exit'
 ```
+
+**Three postflight checks always fail in a container** and are not regressions: the WSS certificate (self-signed), SSH root login (no sshd), and the DKIM DNS match (no public DNS). 35 of 38 is the clean result there.
 
 Assertions worth making afterwards — each of these has caught a real bug:
 
@@ -132,8 +142,13 @@ Assertions worth making afterwards — each of these has caught a real bug:
 - **zero `[ERR]`/`[CRIT]` in `$PREFIX/log/freeswitch.log`** — a successful build does not imply a clean boot
 - re-running the script over the finished install exits 0 again (it is meant to be idempotent)
 
-For portal changes, in the same container:
+For the portal seam, in the same container. Point it at a locally built tarball with
+`PORTAL_TARBALL=/root/qwixbox-portal-dev.tar.gz` in `config.env` to test an unreleased portal;
+leave it unset to exercise the real download:
 
+- **corrupt the `.sha256` and re-run step 41 — it must abort, not install.** Same for a
+  `contractVersion` the installer does not speak, and a `requiredEnvKeys` entry that
+  `resources/conf/api/env` does not set. All three were verified by doing them
 - anonymous: `/` is the login page, the app routes 404, `/api/*` 401, `/health` returns **JSON not HTML**, `POST /api/auth/sign-up/email` 404
 - signed in: a deep-link refresh on `/trunks` returns the app rather than 404 — the whole `auth_request` design exists to make that hold
 - **a low-privilege role is refused what it must not do.** Sign in as `viewer` and attempt a trunk create; a `400` for a missing field means the gate passed and validation ran, a `200` means it did not

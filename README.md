@@ -88,9 +88,17 @@ docs/                   MVP checklist, roadmap, and design notes for features no
 resources/              systemd unit template
 resources/conf/         the config files the steps deploy, one directory per step
 resources/lua/          FreeSWITCH call-time scripts (XML handler, ring groups, IVR, ...)
-portal/api/             the Hono API source, plus the operator CLIs
-portal/web/             the React admin portal
+versions.env            every upstream pin - see "Updating one component"
 ```
+
+The portal and the marketing site are separate repositories, so that each can be released on its
+own schedule and a Kamailio patch does not carry a portal change with it:
+
+| | |
+|---|---|
+| [QwixBox/portal](https://github.com/QwixBox/portal) | the Hono API, the operator CLIs and the React admin portal. Published as a checksummed release tarball that `versions.env` pins by version — the installer downloads it rather than building it here |
+| [QwixBox/site](https://github.com/QwixBox/site) | qwixbox.com, and the Worker serving `get.qwixbox.com`. Renders the `docs/` in **this** repo at a pinned ref |
+| [QwixBox/qwixbox](https://github.com/QwixBox/qwixbox) | umbrella: all three as submodules, one branch per release channel |
 
 ## Quick start
 
